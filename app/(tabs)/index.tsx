@@ -422,7 +422,8 @@ function CatalogScreen() {
     } catch {}
   }, []);
   const [isSearching, setIsSearching] = useState(false);
-  const [searchError, setSearchError] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const lastAudius = useRef<{ key: string; batches: Track[][] }>({ key: "", batches: [] });
   const [playCounts, setPlayCounts] = useState<Record<string, { starts: number; listens: number }>>({});
 
   const listPositions = useRef({ main: { y: 0 }, uploads: { y: 0 }, my_music: { y: 0 } });
@@ -606,7 +607,7 @@ function CatalogScreen() {
   const fetchRecommendedMusic = async (query: string, genre: string) => {
     const db = supabase;
     if (!db) {
-      setSearchError(true);
+      setSearchError('Не удалось обновить музыкальный каталог');
       return;
     }
     // Отменяем предыдущий запрос: иначе запоздавший ответ на старый запрос перезапишет свежие результаты
@@ -615,9 +616,11 @@ function CatalogScreen() {
     searchAbortRef.current = controller;
 
     setIsSearching(true);
-    setSearchError(false);
+    setSearchError(null);
     let aggregated: Track[] = [];
-    let failedSources = 0;
+    const key = JSON.stringify([query.trim(), genre]);
+    const sameSearch = lastAudius.current.key === key;
+    if (!sameSearch) lastAudius.current = { key, batches: [] };
 
     try {
       const term = query.trim();
@@ -646,7 +649,7 @@ function CatalogScreen() {
         db.from('ritm_hidden_tracks').select('track_id').abortSignal(controller.signal),
       ]);
       if (controller.signal.aborted) return;
-      if (!local || authors?.error || visibility.error) failedSources++;
+      const cloudFailed = !local || !!authors?.error || !!visibility.error;
       setAuthorResults(authors?.data ?? []);
       const matchingProfiles = new Set(authors?.data?.map(author => author.id) ?? []);
       if (!visibility.error) {
@@ -664,14 +667,14 @@ function CatalogScreen() {
         return value;
       };
       const localMatches = new Set<string>();
-      for (const track of local ?? []) {
+      for (const track of local ?? searchCatalog.current?.tracks ?? []) {
         if (!matchesGenre(track.genre)) continue;
         if (term.length < 2 || score(track) > 0 || (track.user_id && matchingProfiles.has(track.user_id))) {
           aggregated.push(track);
           localMatches.add(track.id);
         }
       }
-      setGlobalSearchResults(term.length >= 2 ? aggregated.filter(track => !omitted.has(track.id)).sort((a, b) => score(b) - score(a)) : aggregated.filter(track => !omitted.has(track.id)));
+      if (!sameSearch) setGlobalSearchResults(term.length >= 2 ? aggregated.filter(track => !omitted.has(track.id)).sort((a, b) => score(b) - score(a)) : aggregated.filter(track => !omitted.has(track.id)));
 
       const hosts = await getAudiusHosts();
       if (controller.signal.aborted) return;
@@ -718,14 +721,15 @@ function CatalogScreen() {
       if (controller.signal.aborted) return;
       setAudiusAuthors(Array.isArray(accountResults?.data) ? accountResults.data.filter((item: any) =>
         typeof item.name === 'string' && /^[a-zA-Z0-9]{1,32}$/.test(item.id)) : []);
-      if (responses.every(r => !r)) failedSources++;
 
-      responses.forEach((res) => {
+
+      responses.forEach((res, index) => {
         if (res && res.data && Array.isArray(res.data)) {
           const items = res.data.filter((item: any) => item.is_streamable !== false && !item.is_unlisted && !item.stream_conditions).map((item: any) => mapAudiusTrack(item, host))
             .filter((track: Track) => matchesGenre(track.genre));
-          aggregated.push(...items);
+          lastAudius.current.batches[index] = items;
         }
+        aggregated.push(...(lastAudius.current.batches[index] ?? []));
       });
 
       const filtered = [...new Map(aggregated.map(t => [t.id, t])).values()].filter(t => !omitted.has(t.id));
@@ -733,9 +737,11 @@ function CatalogScreen() {
         .filter(item => item.score > 0 || localMatches.has(item.track.id))
         .sort((a, b) => b.score - a.score || Number(localMatches.has(b.track.id)) - Number(localMatches.has(a.track.id))).map(item => item.track) : filtered;
       setGlobalSearchResults(ranked);
-      if (filtered.length === 0 && failedSources > 0) setSearchError(true);
+      if (cloudFailed && responses.every(r => !r)) setSearchError('Не удалось обновить музыкальный каталог');
+      else if (cloudFailed) setSearchError('Каталог «Ритма» временно недоступен');
+      else if (responses.some(r => !r)) setSearchError('Не все результаты Audius загрузились');
     } catch (err) {
-      if (!controller.signal.aborted) setSearchError(true);
+      if (!controller.signal.aborted) setSearchError('Не удалось обновить музыкальный каталог');
     } finally {
       // Индикатор гасит только последний запрос, отменённый его не трогает
       if (searchAbortRef.current === controller) setIsSearching(false);
@@ -2051,8 +2057,8 @@ function CatalogScreen() {
                   onPress={() => void fetchRecommendedMusic(searchQuery, selectedGenre)}
                   style={{ backgroundColor: 'rgba(250, 35, 59, 0.08)', borderRadius: 12, padding: 14, marginBottom: 12 }}
                 >
-                  <Text style={{ color: '#fa233b', fontWeight: '700', fontSize: 14 }}>Не удалось загрузить музыку</Text>
-                  <Text style={{ color: '#8e8e93', fontSize: 12, marginTop: 2 }}>Проверьте соединение и нажмите, чтобы повторить</Text>
+                  <Text style={{ color: '#fa233b', fontWeight: '700', fontSize: 14 }}>{searchError}</Text>
+                  <Text style={{ color: '#8e8e93', fontSize: 12, marginTop: 2 }}>Повторить загрузку</Text>
                 </Pressable>
               )}
 
